@@ -456,7 +456,7 @@ class Path:
     async def is_mount(self) -> bool:
         return await self._run(os.path.ismount, self._path)
 
-    if sys.version_info >= (3, 12):
+    if sys.version_info >= (3, 14):
 
         def is_relative_to(self, other: StrPath) -> bool:
             target = other._path if isinstance(other, Path) else other
@@ -565,11 +565,19 @@ class Path:
     async def readlink(self) -> Self:
         return self.with_segments(await self._run(self._path.readlink))
 
-    if sys.version_info >= (3, 12):
+    if sys.version_info >= (3, 14):
 
         def relative_to(self, other: StrPath, *, walk_up: bool = False) -> Self:
             target = other._path if isinstance(other, Path) else other
             return self.with_segments(self._path.relative_to(target, walk_up=walk_up))
+
+    elif sys.version_info >= (3, 12):
+
+        def relative_to(
+            self, other: StrPath, /, *others: StrPath, walk_up: bool = False
+        ) -> Self:
+            targets = [o._path if isinstance(o, Path) else o for o in (other, *others)]
+            return self.with_segments(self._path.relative_to(*targets, walk_up=walk_up))
 
     else:
 
