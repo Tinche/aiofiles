@@ -1,6 +1,8 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from io import BufferedWriter, FileIO
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -53,6 +55,67 @@ async def test_file_async_context_aexit_uses_configured_executor():
             pass
 
     assert file.closed
+
+
+@pytest.mark.parametrize("fail_close", [False, True])
+async def test_file_async_context_aexit_survives_cancellation(
+    tmp_path, monkeypatch, fail_close
+):
+    path = tmp_path / "buffered.bin"
+    data = b"buffered write"
+    loop = asyncio.get_running_loop()
+    worker_busy = asyncio.Event()
+    leaving_context = asyncio.Event()
+    release_worker = Event()
+    file = None
+    errors = []
+    close_error = OSError("failed to close buffered file")
+
+    if fail_close:
+
+        class FailingExit(BufferedWriter):
+            def __exit__(self, *exc_details):
+                super().__exit__(*exc_details)
+                raise close_error
+
+        def open_with_failing_exit(path, *_args, **_kwargs):
+            return FailingExit(FileIO(path, "w"))
+
+        monkeypatch.setattr("aiofiles.threadpool.sync_open", open_with_failing_exit)
+    loop.set_exception_handler(
+        lambda _loop, context: errors.append(context["exception"])
+    )
+
+    def occupy_executor():
+        loop.call_soon_threadsafe(worker_busy.set)
+        release_worker.wait()
+
+    async def write_file(executor):
+        nonlocal file
+        async with aioopen(path, "wb", executor=executor) as file:
+            await file.write(data)
+            loop.run_in_executor(executor, occupy_executor)
+            await worker_busy.wait()
+            # The exit submits the close before the waiting test runs again.
+            leaving_context.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        task = asyncio.create_task(write_file(executor))
+        try:
+            await asyncio.wait_for(leaving_context.wait(), timeout=5)
+            assert not file.closed
+            assert path.read_bytes() == b""
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            release_worker.set()
+
+        await loop.run_in_executor(executor, lambda: None)
+        assert file.closed
+        assert path.read_bytes() == data
+        assert cancelled.value.__traceback__ is not None
+        assert errors == ([close_error] if fail_close else [])
 
 
 async def test_filetask_async_context_aexit():
