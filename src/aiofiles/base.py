@@ -1,4 +1,4 @@
-from asyncio import get_running_loop
+from asyncio import CancelledError, get_running_loop, shield
 from collections.abc import Awaitable
 from contextlib import AbstractAsyncContextManager
 from functools import partial, wraps
@@ -55,6 +55,20 @@ class AsyncIndirectBase(AsyncBase):
         pass  # discard writes
 
 
+def _report_cleanup_error(future):
+    if future.cancelled():
+        return
+    error = future.exception()
+    if error is not None and not isinstance(error, CancelledError):
+        future.get_loop().call_exception_handler(
+            {
+                "message": "Async context cleanup failed after cancellation",
+                "exception": error,
+                "future": future,
+            }
+        )
+
+
 class AiofilesContextManager(Awaitable, AbstractAsyncContextManager):
     """An adjusted async context manager for aiofiles."""
 
@@ -73,7 +87,13 @@ class AiofilesContextManager(Awaitable, AbstractAsyncContextManager):
         return await self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        await self._obj._loop.run_in_executor(
+        cleanup = self._obj._loop.run_in_executor(
             self._obj._executor, self._obj._file.__exit__, exc_type, exc_val, exc_tb
         )
+        try:
+            # A cancelled task must not cancel a queued close.
+            await shield(cleanup)
+        except CancelledError:
+            cleanup.add_done_callback(_report_cleanup_error)
+            raise
         self._obj = None
