@@ -133,6 +133,18 @@ several useful `os` functions that deal with files:
 - `path.samefile`
 - `path.sameopenfile`
 
+`aiofiles.os.scandir` returns an iterator that supports `async for` and
+`async with`, which run in the executor:
+
+```python
+async with await aiofiles.os.scandir(path) as entries:
+    async for entry in entries:
+        print(entry.name)
+```
+
+Without `async with`, close it with `await entries.aclose()`. Plain `for`,
+`with` and `close()` still work, but they block the event loop.
+
 ### Tempfile
 
 **aiofiles.tempfile** implements the following interfaces:
