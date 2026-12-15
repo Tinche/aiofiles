@@ -275,3 +275,14 @@ async def test_mode_property(mode):
         assert file.mode == mode
 
     assert file.closed
+
+
+async def test_reconfigure_flushes_and_changes_encoding(tmp_path):
+    path = tmp_path / "text"
+    async with aioopen(path, mode="w", encoding="utf-8") as file:
+        await file.write("café")
+        await file.reconfigure(encoding="latin-1")
+        assert path.read_bytes() == "café".encode()
+        await file.write("café")
+
+    assert path.read_bytes() == "café".encode() + "café".encode("latin-1")

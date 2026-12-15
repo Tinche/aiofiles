@@ -84,6 +84,7 @@ and delegate to an executor:
 - `readinto`
 - `readline`
 - `readlines`
+- `reconfigure` (text streams)
 - `seek`
 - `seekable`
 - `tell`
