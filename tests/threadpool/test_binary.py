@@ -79,9 +79,9 @@ async def test_simple_flush(mode, buffering, tmpdir):
         assert b"0" == full_file.read_binary()
 
 
-@pytest.mark.parametrize("mode", ["rb+", "wb+", "ab+"])
+@pytest.mark.parametrize("mode", ["rb", "rb+", "wb+", "ab+"])
 async def test_simple_peek(mode, tmpdir):
-    """Test flushing to a file."""
+    """Test peeking into a file."""
     filename = "file.bin"
 
     full_file = tmpdir.join(filename)

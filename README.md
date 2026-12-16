@@ -78,6 +78,7 @@ and delegate to an executor:
 - `close`
 - `flush`
 - `isatty`
+- `peek`
 - `read`
 - `readall`
 - `read1`
