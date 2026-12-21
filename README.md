@@ -94,6 +94,13 @@ and delegate to an executor:
 
 In case of failure, one of the usual exceptions will be raised.
 
+If you already have an open file, `aiofiles.wrap(file)` returns an
+asynchronous wrapper around that same file. Wrapping is synchronous and
+preserves the file position. Like `aiofiles.open()`, it accepts optional
+`loop` and `executor` arguments. The wrapper does not manage the file's
+lifetime. Use the original file's context manager or call
+`await wrapped.close()` to close the underlying file.
+
 `aiofiles.stdin`, `aiofiles.stdout`, `aiofiles.stderr`,
 `aiofiles.stdin_bytes`, `aiofiles.stdout_bytes`, and
 `aiofiles.stderr_bytes` provide async access to `sys.stdin`,

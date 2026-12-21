@@ -31,6 +31,7 @@ __all__ = (
     "stdin_bytes",
     "stdout_bytes",
     "stderr_bytes",
+    "wrap",
 )
 
 
@@ -97,6 +98,7 @@ async def _open(
 
 @singledispatch
 def wrap(file, *, loop=None, executor=None):
+    """Give an already-open file executor-backed coroutine methods."""
     msg = f"Unsupported io type: {file}."
     raise TypeError(msg)
 
