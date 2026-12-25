@@ -5,6 +5,7 @@ import os
 import pathlib
 import platform
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -681,6 +682,219 @@ async def test_iterdir_one_hop_per_item(tmp_path):
         # One submission creates the iterator, then one per next() call:
         # len(entries) items plus the final call signalling exhaustion.
         assert executor.submissions == 1 + len(entries) + 1
+
+
+async def test_iterate_closes_generator_in_executor_on_early_exit(
+    tmp_path, monkeypatch
+):
+    """Closing an unexhausted path iterator closes its generator in the executor."""
+    event_loop_tid = threading.get_ident()
+    close_threads = []
+
+    def fake_iterdir(self):
+        try:
+            yield tmp_path / "a"
+            yield tmp_path / "b"
+        finally:
+            close_threads.append(threading.get_ident())
+
+    monkeypatch.setattr(pathlib.Path, "iterdir", fake_iterdir)
+    with RecordingExecutor(max_workers=1) as executor:
+        path = Path(tmp_path, executor=executor)
+        entries = path.iterdir()
+        try:
+            first = await entries.__anext__()
+            assert first == Path(tmp_path, "a")
+            assert close_threads == []
+            before_close = executor.submissions
+        finally:
+            await entries.aclose()
+
+        assert len(close_threads) == 1
+        assert close_threads[0] != event_loop_tid
+        assert executor.submissions == before_close + 1
+
+
+async def test_iterate_closes_generator_after_in_flight_cancellation(
+    tmp_path, monkeypatch
+):
+    """Cancelling mid-step waits for the running next() before closing the generator."""
+    entered = threading.Event()
+    release = threading.Event()
+    closed = False
+    captured = []
+
+    def blocking_iterdir(self):
+        nonlocal closed
+        try:
+            yield tmp_path / "a"
+            entered.set()
+            release.wait(timeout=5)
+            yield tmp_path / "b"
+        finally:
+            closed = True
+
+    def spy_iterdir(self):
+        gen = blocking_iterdir(self)
+        captured.append(gen)
+        return gen
+
+    monkeypatch.setattr(pathlib.Path, "iterdir", spy_iterdir)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        path = Path(tmp_path, executor=executor)
+        agen = path.iterdir()
+        assert await agen.__anext__() == Path(tmp_path, "a")
+
+        next_task = asyncio.create_task(agen.__anext__())
+        await asyncio.to_thread(entered.wait, 5)
+        next_task.cancel()
+        await asyncio.sleep(0.05)
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await next_task
+
+        assert closed
+        assert captured[0].gi_frame is None
+
+
+async def test_iterate_closes_generator_when_executor_already_shut_down(
+    tmp_path, monkeypatch
+):
+    """Closing after a custom executor shuts down falls back instead of failing."""
+    closed = False
+    captured = []
+
+    def fake_iterdir(self):
+        nonlocal closed
+        try:
+            yield tmp_path / "a"
+            yield tmp_path / "b"
+        finally:
+            closed = True
+
+    def spy_iterdir(self):
+        gen = fake_iterdir(self)
+        captured.append(gen)
+        return gen
+
+    monkeypatch.setattr(pathlib.Path, "iterdir", spy_iterdir)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        path = Path(tmp_path, executor=executor)
+        agen = path.iterdir()
+        assert await agen.__anext__() == Path(tmp_path, "a")
+
+    await agen.aclose()
+    assert closed
+    assert captured[0].gi_frame is None
+
+
+async def test_iterate_keeps_queued_close_running_after_cancellation(
+    tmp_path, monkeypatch
+):
+    """Cancelling during cleanup keeps the queued close running on the executor."""
+    event_loop_tid = threading.get_ident()
+    entered = threading.Event()
+    release = threading.Event()
+    closed_event = threading.Event()
+    close_threads = []
+    captured = []
+
+    def blocking_iterdir(self):
+        try:
+            yield tmp_path / "a"
+            entered.set()
+            release.wait(timeout=5)
+            yield tmp_path / "b"
+        finally:
+            close_threads.append(threading.get_ident())
+            closed_event.set()
+
+    def spy_iterdir(self):
+        gen = blocking_iterdir(self)
+        captured.append(gen)
+        return gen
+
+    monkeypatch.setattr(pathlib.Path, "iterdir", spy_iterdir)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        path = Path(tmp_path, executor=executor)
+        agen = path.iterdir()
+        assert await agen.__anext__() == Path(tmp_path, "a")
+
+        next_task = asyncio.create_task(agen.__anext__())
+        await asyncio.to_thread(entered.wait, 5)
+        # First cancel enters finally and queues close behind the in-flight next().
+        next_task.cancel()
+        await asyncio.sleep(0.05)
+        # Second cancel interrupts awaiting the queued close; it must stay queued.
+        next_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await next_task
+
+        release.set()
+        assert await asyncio.to_thread(closed_event.wait, 5)
+
+    assert len(close_threads) == 1
+    assert close_threads[0] != event_loop_tid
+    assert captured[0].gi_frame is None
+
+
+async def test_iterate_ignores_non_callable_close_attribute(tmp_path, monkeypatch):
+    """Iterators with a non-callable close attribute do not fail on early exit."""
+
+    class NonCallableCloseIter:
+        close = True
+
+        def __init__(self, items):
+            self._items = iter(items)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._items)
+
+    monkeypatch.setattr(
+        pathlib.Path,
+        "iterdir",
+        lambda self: NonCallableCloseIter([tmp_path / "a", tmp_path / "b"]),
+    )
+    path = Path(tmp_path)
+    entries = path.iterdir()
+    try:
+        assert await entries.__anext__() == Path(tmp_path, "a")
+    finally:
+        await entries.aclose()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="walk is 3.12+")
+async def test_walk_closes_underlying_generator_in_executor(tmp_path, monkeypatch):
+    """walk() closes its underlying generator in the executor on early exit."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    captured = []
+    orig_walk = pathlib.Path.walk
+
+    def spy_walk(self, *args, **kwargs):
+        gen = orig_walk(self, *args, **kwargs)
+        captured.append(gen)
+        return gen
+
+    monkeypatch.setattr(pathlib.Path, "walk", spy_walk)
+
+    with RecordingExecutor(max_workers=1) as executor:
+        path = Path(tmp_path, executor=executor)
+        walk_iter = path.walk()
+        try:
+            root, _dirs, _files = await walk_iter.__anext__()
+            assert root == path
+            assert captured[0].gi_frame is not None
+            before_close = executor.submissions
+        finally:
+            await walk_iter.aclose()
+
+        assert captured[0].gi_frame is None
+        assert executor.submissions == before_close + 1
 
 
 async def test_loop_kwarg(tmp_path):
