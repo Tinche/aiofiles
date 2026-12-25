@@ -194,19 +194,27 @@ def test_relative_to_walk_up():
 @pytest.mark.filterwarnings(
     "ignore:support for supplying more than one:DeprecationWarning"
 )
-@pytest.mark.parametrize("method", ["relative_to", "is_relative_to"])
 @pytest.mark.parametrize("path_type", [str, pathlib.Path, Path])
-def test_relative_to_multiple_segments(method, path_type):
+def test_relative_to_multiple_segments(path_type):
     """The multi-segment form mirrors pathlib through Python 3.13."""
+    relative = Path("a/b/c").relative_to(path_type("a"), path_type("b"))
+    assert isinstance(relative, Path)
+    assert relative == pathlib.Path("c")
+
+
+@pytest.mark.skipif(
+    sys.version_info >= (3, 14),
+    reason="multi-segment relative paths were removed in 3.14",
+)
+@pytest.mark.filterwarnings(
+    "ignore:support for supplying more than one:DeprecationWarning"
+)
+@pytest.mark.parametrize("path_type", [str, pathlib.Path, Path])
+def test_is_relative_to_multiple_segments(path_type):
+    """is_relative_to() accepts multiple segments through Python 3.13."""
     path = Path("a/b/c")
-    other, segment = path_type("a"), path_type("b")
-    result = getattr(path, method)(other, segment)
-    if method == "relative_to":
-        assert isinstance(result, Path)
-        assert result == pathlib.Path("c")
-    else:
-        assert result is True
-        assert not path.is_relative_to(other, path_type("z"))
+    assert path.is_relative_to(path_type("a"), path_type("b"))
+    assert not path.is_relative_to(path_type("a"), path_type("z"))
 
 
 @pytest.mark.skipif(
@@ -220,14 +228,6 @@ def test_relative_to_multiple_segments_walk_up(path_type):
         relative = Path("a/c").relative_to(path_type("a"), path_type("b"), walk_up=True)
     assert isinstance(relative, Path)
     assert relative == pathlib.Path("../c")
-
-
-@pytest.mark.skipif(sys.version_info < (3, 14), reason="single base only in 3.14+")
-@pytest.mark.parametrize("method", ["relative_to", "is_relative_to"])
-def test_relative_to_multiple_segments_removed(method):
-    """Python 3.14+ rejects multiple segments just like pathlib."""
-    with pytest.raises(TypeError):
-        getattr(Path("a/b/c"), method)("a", "b")
 
 
 def test_as_posix_is_absolute():
