@@ -275,3 +275,20 @@ async def test_mode_property(mode):
         assert file.mode == mode
 
     assert file.closed
+
+
+async def test_readable_is_synchronous():
+    """readable() is a direct proxy, like on binary files.
+
+    Regression test: it was also listed in delegate_to_executor for
+    text wrappers, which overwrote the sync proxy with a coroutine,
+    so ``file.readable()`` returned a bool for binary files but a
+    coroutine for text files.
+    """
+    filename = join(dirname(__file__), "..", "resources", "multiline_file.txt")
+
+    async with aioopen(filename, mode="r") as file:
+        assert file.readable() is True
+
+    async with aioopen(filename, mode="rb") as file:
+        assert file.readable() is True
