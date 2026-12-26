@@ -9,12 +9,13 @@ import functools
 import os
 import pathlib
 import sys
+import threading
 from typing import TYPE_CHECKING
 
 from .threadpool import open as _open
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator
     from concurrent.futures import Executor
     from typing import TypeVar
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
         from pathlib.types import PathInfo
 
     _T = TypeVar("_T")
+    _U = TypeVar("_U")
     _P = ParamSpec("_P")
 
 
@@ -139,21 +141,92 @@ class Path:
         cb = functools.partial(func, *args, **kwargs)
         return await self._loop.run_in_executor(self._executor, cb)
 
-    async def _iterate(
+    async def _drive_iterator(
+        self,
+        factory: Callable[[], Iterable[_T]],
+        transform: Callable[[_T], _U],
+    ) -> AsyncIterator[_U]:
+        """Drive a blocking iterator from the executor, one item per hop."""
+
+        def start() -> Iterator[_T]:
+            return iter(factory())
+
+        iterator = await self._run(start)
+        close = getattr(iterator, "close", None)
+        if not callable(close):
+
+            def step_simple() -> _T | None:
+                return next(iterator, None)
+
+            while (item := await self._run(step_simple)) is not None:
+                yield transform(item)
+            return
+
+        close_fn = close
+        exhausted = False
+        cancelled = False
+        lock = threading.Lock()
+        in_step = False
+        close_requested = False
+
+        def step() -> _T | None:
+            nonlocal in_step
+            with lock:
+                if close_requested:
+                    return None
+                in_step = True
+            try:
+                return next(iterator, None)
+            finally:
+                with lock:
+                    in_step = False
+                    should_close = close_requested
+                if should_close:
+                    close_fn()
+
+        try:
+            while (item := await self._run(step)) is not None:
+                yield transform(item)
+            exhausted = True
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if not exhausted:
+                with lock:
+                    close_requested = True
+                    defer_to_step = in_step
+                if not defer_to_step:
+                    try:
+                        fut = self._loop.run_in_executor(self._executor, close_fn)
+                    except RuntimeError:
+                        close_fn()
+                    else:
+                        if cancelled:
+                            fut.add_done_callback(
+                                lambda f: None if f.cancelled() else f.exception()
+                            )
+                        else:
+                            try:
+                                await asyncio.shield(fut)
+                            except asyncio.CancelledError:
+                                fut.add_done_callback(
+                                    lambda f: None if f.cancelled() else f.exception()
+                                )
+                                raise
+
+    def _wrap_iter_path(self, item: pathlib.Path) -> Self:
+        derived = self.with_segments(item)
+        # Reuse item so iterdir() entries keep prefetched info.
+        derived._path = item
+        return derived
+
+    def _iterate(
         self,
         factory: Callable[[], Iterable[pathlib.Path]],
     ) -> AsyncIterator[Self]:
-        """Drive a blocking iterator from the executor, one item per hop."""
-        iterator = iter(await self._run(factory))
-
-        def step() -> pathlib.Path | None:
-            return next(iterator, None)
-
-        while (item := await self._run(step)) is not None:
-            derived = self.with_segments(item)
-            # Reuse item so iterdir() entries keep prefetched info.
-            derived._path = item
-            yield derived
+        """Drive a blocking path iterator from the executor, one item per hop."""
+        return self._drive_iterator(factory, self._wrap_iter_path)
 
     def __fspath__(self) -> str:
         return self._path.__fspath__()
@@ -651,20 +724,16 @@ class Path:
 
     if sys.version_info >= (3, 12):
 
-        async def walk(
+        def walk(
             self,
             top_down: bool = True,
             on_error: Callable[[OSError], object] | None = None,
             follow_symlinks: bool = False,
         ) -> AsyncIterator[tuple[Self, list[str], list[str]]]:
-            gen = await self._run(self._path.walk, top_down, on_error, follow_symlinks)
-
-            def step() -> tuple[pathlib.Path, list[str], list[str]] | None:
-                return next(gen, None)
-
-            while (item := await self._run(step)) is not None:
-                root, dirs, files = item
-                yield self.with_segments(root), dirs, files
+            return self._drive_iterator(
+                functools.partial(self._path.walk, top_down, on_error, follow_symlinks),
+                lambda item: (self.with_segments(item[0]), item[1], item[2]),
+            )
 
     def with_name(self, name: str) -> Self:
         return self.with_segments(self._path.with_name(name))
