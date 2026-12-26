@@ -715,24 +715,26 @@ async def test_iterate_closes_generator_in_executor_on_early_exit(
         assert executor.submissions == before_close + 1
 
 
-async def test_iterate_closes_generator_after_in_flight_cancellation(
+async def test_iterate_cancellation_does_not_wait_for_in_flight_next(
     tmp_path, monkeypatch
 ):
-    """Cancelling mid-step waits for the running next() before closing the generator."""
+    """Timing out mid-step returns immediately and closes once next() finishes."""
+    event_loop_tid = threading.get_ident()
     entered = threading.Event()
     release = threading.Event()
-    closed = False
+    closed_event = threading.Event()
+    close_threads = []
     captured = []
 
     def blocking_iterdir(self):
-        nonlocal closed
         try:
             yield tmp_path / "a"
             entered.set()
             release.wait(timeout=5)
             yield tmp_path / "b"
         finally:
-            closed = True
+            close_threads.append(threading.get_ident())
+            closed_event.set()
 
     def spy_iterdir(self):
         gen = blocking_iterdir(self)
@@ -747,15 +749,17 @@ async def test_iterate_closes_generator_after_in_flight_cancellation(
 
         next_task = asyncio.create_task(agen.__anext__())
         await asyncio.to_thread(entered.wait, 5)
-        next_task.cancel()
-        await asyncio.sleep(0.05)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(next_task, timeout=0.05)
+
+        # The caller timed out without waiting for the blocked next() call.
+        assert not closed_event.is_set()
         release.set()
+        assert await asyncio.to_thread(closed_event.wait, 5)
 
-        with pytest.raises(asyncio.CancelledError):
-            await next_task
-
-        assert closed
-        assert captured[0].gi_frame is None
+    assert len(close_threads) == 1
+    assert close_threads[0] != event_loop_tid
+    assert captured[0].gi_frame is None
 
 
 async def test_iterate_closes_generator_when_executor_already_shut_down(
@@ -792,28 +796,30 @@ async def test_iterate_closes_generator_when_executor_already_shut_down(
 async def test_iterate_keeps_queued_close_running_after_cancellation(
     tmp_path, monkeypatch
 ):
-    """Cancelling during cleanup keeps the queued close running on the executor."""
+    """Cancelling aclose() returns immediately while queued cleanup finishes."""
     event_loop_tid = threading.get_ident()
-    entered = threading.Event()
-    release = threading.Event()
+    busy_entered = threading.Event()
+    busy_release = threading.Event()
     closed_event = threading.Event()
     close_threads = []
     captured = []
 
-    def blocking_iterdir(self):
+    def fake_iterdir(self):
         try:
             yield tmp_path / "a"
-            entered.set()
-            release.wait(timeout=5)
             yield tmp_path / "b"
         finally:
             close_threads.append(threading.get_ident())
             closed_event.set()
 
     def spy_iterdir(self):
-        gen = blocking_iterdir(self)
+        gen = fake_iterdir(self)
         captured.append(gen)
         return gen
+
+    def block_worker():
+        busy_entered.set()
+        busy_release.wait(timeout=5)
 
     monkeypatch.setattr(pathlib.Path, "iterdir", spy_iterdir)
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -821,19 +827,69 @@ async def test_iterate_keeps_queued_close_running_after_cancellation(
         agen = path.iterdir()
         assert await agen.__anext__() == Path(tmp_path, "a")
 
-        next_task = asyncio.create_task(agen.__anext__())
-        await asyncio.to_thread(entered.wait, 5)
-        # First cancel enters finally and queues close behind the in-flight next().
-        next_task.cancel()
-        await asyncio.sleep(0.05)
-        # Second cancel interrupts awaiting the queued close; it must stay queued.
-        next_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await next_task
+        blocker = executor.submit(block_worker)
+        await asyncio.to_thread(busy_entered.wait, 5)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(agen.aclose(), timeout=0.05)
 
-        release.set()
+        assert not closed_event.is_set()
+        busy_release.set()
         assert await asyncio.to_thread(closed_event.wait, 5)
+        blocker.result(timeout=5)
 
+    assert len(close_threads) == 1
+    assert close_threads[0] != event_loop_tid
+    assert captured[0].gi_frame is None
+
+
+async def test_iterate_cancellation_while_step_queued_does_not_block(
+    tmp_path, monkeypatch
+):
+    """Timing out while step is queued returns immediately and closes in executor."""
+    event_loop_tid = threading.get_ident()
+    busy_entered = threading.Event()
+    busy_release = threading.Event()
+    closed_event = threading.Event()
+    close_threads = []
+    yielded = []
+    captured = []
+
+    def fake_iterdir(self):
+        try:
+            yielded.append("a")
+            yield tmp_path / "a"
+            yielded.append("b")
+            yield tmp_path / "b"
+        finally:
+            close_threads.append(threading.get_ident())
+            closed_event.set()
+
+    def spy_iterdir(self):
+        gen = fake_iterdir(self)
+        captured.append(gen)
+        return gen
+
+    def block_worker():
+        busy_entered.set()
+        busy_release.wait(timeout=5)
+
+    monkeypatch.setattr(pathlib.Path, "iterdir", spy_iterdir)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        path = Path(tmp_path, executor=executor)
+        agen = path.iterdir()
+        assert await agen.__anext__() == Path(tmp_path, "a")
+
+        blocker = executor.submit(block_worker)
+        await asyncio.to_thread(busy_entered.wait, 5)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(agen.__anext__(), timeout=0.05)
+
+        assert not closed_event.is_set()
+        busy_release.set()
+        assert await asyncio.to_thread(closed_event.wait, 5)
+        blocker.result(timeout=5)
+
+    assert yielded == ["a"]
     assert len(close_threads) == 1
     assert close_threads[0] != event_loop_tid
     assert captured[0].gi_frame is None

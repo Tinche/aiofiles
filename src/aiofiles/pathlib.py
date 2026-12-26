@@ -153,37 +153,67 @@ class Path:
 
         iterator = await self._run(start)
         close = getattr(iterator, "close", None)
+        if not callable(close):
+
+            def step_simple() -> _T | None:
+                return next(iterator, None)
+
+            while (item := await self._run(step_simple)) is not None:
+                yield transform(item)
+            return
+
+        close_fn = close
         exhausted = False
+        cancelled = False
         lock = threading.Lock()
+        in_step = False
+        close_requested = False
 
         def step() -> _T | None:
+            nonlocal in_step
             with lock:
+                if close_requested:
+                    return None
+                in_step = True
+            try:
                 return next(iterator, None)
+            finally:
+                with lock:
+                    in_step = False
+                    should_close = close_requested
+                if should_close:
+                    close_fn()
 
         try:
             while (item := await self._run(step)) is not None:
                 yield transform(item)
             exhausted = True
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            if not exhausted and callable(close):
-                close_fn = close
-
-                def close_iterator() -> None:
-                    with lock:
-                        close_fn()
-
-                try:
-                    fut = self._loop.run_in_executor(self._executor, close_iterator)
-                except RuntimeError:
-                    close_iterator()
-                else:
+            if not exhausted:
+                with lock:
+                    close_requested = True
+                    defer_to_step = in_step
+                if not defer_to_step:
                     try:
-                        await asyncio.shield(fut)
-                    except asyncio.CancelledError:
-                        fut.add_done_callback(
-                            lambda f: None if f.cancelled() else f.exception()
-                        )
-                        raise
+                        fut = self._loop.run_in_executor(self._executor, close_fn)
+                    except RuntimeError:
+                        close_fn()
+                    else:
+                        if cancelled:
+                            fut.add_done_callback(
+                                lambda f: None if f.cancelled() else f.exception()
+                            )
+                        else:
+                            try:
+                                await asyncio.shield(fut)
+                            except asyncio.CancelledError:
+                                fut.add_done_callback(
+                                    lambda f: None if f.cancelled() else f.exception()
+                                )
+                                raise
 
     def _wrap_iter_path(self, item: pathlib.Path) -> Self:
         derived = self.with_segments(item)
