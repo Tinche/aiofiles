@@ -1,3 +1,4 @@
+import asyncio
 import io
 import os
 import platform
@@ -120,6 +121,19 @@ async def test_spooled_temporary_file(mode):
 @pytest.mark.skipif(
     platform.system() == "Windows", reason="Doesn't work on Win properly"
 )
+@pytest.mark.parametrize("mode", ["w+", "wb+"])
+async def test_spooled_temporary_file_concurrent_rollover(mode):
+    """Writes made while another write rolls the file over to disk are kept."""
+    lines = [f"line {i}\n" for i in range(200)]
+    data = [line.encode() for line in lines] if "b" in mode else lines
+
+    async with tempfile.SpooledTemporaryFile(max_size=100, mode=mode) as f:
+        await asyncio.gather(*(f.write(line) for line in data))
+
+        await f.seek(0)
+        assert sorted(await f.readlines()) == sorted(data)
+
+
 @pytest.mark.parametrize(
     "test_string, newlines", [("LF\n", "\n"), ("CRLF\r\n", "\r\n")]
 )

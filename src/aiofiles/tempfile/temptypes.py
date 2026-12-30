@@ -1,5 +1,6 @@
 """Async wrappers for spooled temp files and temp directory objects"""
 
+import asyncio
 from functools import partial
 
 from ..base import AsyncBase
@@ -10,7 +11,6 @@ from ..threadpool.utils import (
 )
 
 
-@delegate_to_executor("fileno", "rollover")
 @cond_delegate_to_executor(
     "close",
     "flush",
@@ -26,6 +26,27 @@ from ..threadpool.utils import (
 class AsyncSpooledTemporaryFile(AsyncBase):
     """Async wrapper for SpooledTemporaryFile class"""
 
+    def __init__(self, file, loop, executor):
+        super().__init__(file, loop, executor)
+        self._rollover = None
+
+    async def _wait_for_rollover(self):
+        """Let a rollover started by another task finish before using the file"""
+        while self._rollover is not None and not self._rollover.done():
+            await asyncio.wait([self._rollover])
+
+    async def rollover(self):
+        """Move the contents to disk, sharing a rollover already in progress"""
+        if self._rollover is None or self._rollover.done():
+            self._rollover = self._loop.run_in_executor(
+                self._executor, self._file.rollover
+            )
+        await asyncio.shield(self._rollover)
+
+    async def fileno(self):
+        await self.rollover()
+        return self._file.fileno()
+
     async def _check(self):
         if self._file._rolled:
             return
@@ -35,6 +56,7 @@ class AsyncSpooledTemporaryFile(AsyncBase):
 
     async def write(self, s):
         """Implementation to anticipate rollover"""
+        await self._wait_for_rollover()
         if self._file._rolled:
             cb = partial(self._file.write, s)
             return await self._loop.run_in_executor(self._executor, cb)
@@ -46,6 +68,7 @@ class AsyncSpooledTemporaryFile(AsyncBase):
 
     async def writelines(self, iterable):
         """Implementation to anticipate rollover"""
+        await self._wait_for_rollover()
         if self._file._rolled:
             cb = partial(self._file.writelines, iterable)
             return await self._loop.run_in_executor(self._executor, cb)
