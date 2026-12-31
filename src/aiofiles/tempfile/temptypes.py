@@ -22,7 +22,7 @@ from ..threadpool.utils import (
     "tell",
     "truncate",
 )
-@proxy_property_directly("closed", "encoding", "mode", "name", "newlines")
+@proxy_property_directly("closed", "encoding", "errors", "mode", "name", "newlines")
 class AsyncSpooledTemporaryFile(AsyncBase):
     """Async wrapper for SpooledTemporaryFile class"""
 

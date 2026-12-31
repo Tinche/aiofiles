@@ -117,6 +117,24 @@ async def test_spooled_temporary_file(mode):
         assert await f.read() == data + data
 
 
+async def test_spooled_temporary_file_errors():
+    """A text spooled temporary file exposes `errors`, like `encoding`."""
+
+    async with tempfile.SpooledTemporaryFile(
+        max_size=1, mode="w+", encoding="ascii"
+    ) as f:
+        assert f.encoding == "ascii"
+        assert f.errors == "strict"
+
+        # The error handler is still there after rolling over to disk.
+        await f.write("Hello World!")
+        assert f.errors == "strict"
+
+    async with tempfile.SpooledTemporaryFile(mode="w+b") as f:
+        with pytest.raises(AttributeError, match="errors"):
+            f.errors  # noqa: B018
+
+
 @pytest.mark.skipif(
     platform.system() == "Windows", reason="Doesn't work on Win properly"
 )
